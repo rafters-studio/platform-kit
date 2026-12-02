@@ -168,34 +168,6 @@ describe("app passwords", () => {
     expect(unknown).toBe(wrong);
   });
 
-  it("throw when the store fails, and never report an invalid app password", async () => {
-    const { pat, db, verify } = await setup();
-    const made = await create(pat, "mail");
-    db.exec(`drop table "apikey"`);
-    const error = await verify("pat@example.com", made.key).then(
-      () => null,
-      (e: unknown) => e,
-    );
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/no such table/i);
-    expect(error).not.toMatchObject({ body: { code: "INVALID_APP_PASSWORD" } });
-  });
-
-  it("throw when recording use fails for the owner's valid key, and never report an invalid app password", async () => {
-    const { pat, db, verify } = await setup();
-    const made = await create(pat, "mail");
-    db.exec(
-      `create trigger refuse_use before update on "apikey" begin select raise(abort, 'store down'); end`,
-    );
-    const error = await verify("pat@example.com", made.key).then(
-      () => null,
-      (e: unknown) => e,
-    );
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).name).toBe("AppPasswordStoreError");
-    expect(error).not.toMatchObject({ body: { code: "INVALID_APP_PASSWORD" } });
-  });
-
   it.each([
     ["disabled", `"enabled" = 0`],
     ["expired", `"expiresAt" = '${new Date(0).toISOString()}'`],

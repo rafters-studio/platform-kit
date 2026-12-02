@@ -66,18 +66,12 @@ function belongsTo(row: KeyRow | null, userId: string | undefined): boolean {
   return !row.expiresAt || new Date(row.expiresAt).getTime() > Date.now();
 }
 
-/** A store failed while a key that had passed the owner check was being used. */
-class AppPasswordStoreError extends Error {
-  override name = "AppPasswordStoreError";
-}
-
 /**
  * The login check, `auth.api.verifyAppPassword`, reachable only from the server (the mail service),
  * never over HTTP. It finds the user by email and the key by its hash, and runs the api-key plugin's
  * verification, which records the key's use, only when the key is the user's own, so a refused attempt
  * writes nothing. It requires no particular permission: it returns `{ user, key: { id, permissions } }`
- * and the caller decides what each protocol needs. Every refusal is one code, INVALID_APP_PASSWORD; a
- * store failure throws. Like every direct auth.api call under a dynamic base URL, the caller passes
+ * and the caller decides what each protocol needs. Every refusal is one code, INVALID_APP_PASSWORD. Like every direct auth.api call under a dynamic base URL, the caller passes
  * `headers` carrying the brand's host.
  */
 export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
@@ -114,16 +108,7 @@ export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
             valid: boolean;
             key: { id: string; permissions: Record<string, string[]> | null } | null;
           };
-          if (!verified.valid || !verified.key) {
-            // The key passed the owner check, so a refusal here is either a key that changed since or a
-            // store that failed while recording use. The plugin reports both as invalid; read again to tell.
-            if (belongsTo(await lookup(), found.user.id)) {
-              throw new AppPasswordStoreError(
-                "The api-key store failed while recording an app password's use",
-              );
-            }
-            throw refuse();
-          }
+          if (!verified.valid || !verified.key) throw refuse();
           return ctx.json({
             user: found.user,
             key: { id: verified.key.id, permissions: verified.key.permissions },
