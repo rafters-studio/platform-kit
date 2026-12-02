@@ -1,5 +1,7 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { BrandConfigInput } from "@rafters/platform-contracts";
 import { describe, expect, it } from "vite-plus/test";
+import { apiKeys, IMAP_PERMISSION, SMTP_PERMISSION } from "../../src/server/app-passwords.ts";
 import { brandAuth, type BrandFetch } from "../helpers/brand-auth.ts";
 
 const brand: BrandConfigInput = {
@@ -15,6 +17,24 @@ async function create(fetch: BrandFetch, name: string) {
   return made.json as { id: string; key: string; name: string; permissions: unknown };
 }
 
+/**
+ * The server grants permissions at creation: the api-key plugin refuses them on a request, so the call
+ * goes to the plugin's endpoint with the auth context, as the server's own code would.
+ */
+async function createWith(
+  harness: Awaited<ReturnType<typeof setup>>,
+  email: string,
+  permissions: Record<string, string[]>,
+) {
+  const owner = harness.db.prepare(`select id from "user" where email = ?`).get(email) as {
+    id: string;
+  };
+  return (await apiKeys().endpoints.createApiKey({
+    body: { name: "mail", userId: owner.id, permissions },
+    context: await harness.auth.$context,
+  } as never)) as { id: string; key: string };
+}
+
 async function setup() {
   const harness = brandAuth(brand);
   const pat = harness.browser();
@@ -24,19 +44,19 @@ async function setup() {
     verifyAppPassword(input: {
       body: { email: string; password: string };
       headers: Headers;
-    }): Promise<{ user: { email: string } }>;
+    }): Promise<{ user: { email: string }; key: { id: string; permissions: unknown } }>;
   };
+  const verify = (email: string, password: string) =>
+    api.verifyAppPassword({
+      body: { email, password },
+      headers: new Headers({ host: "bandz.app", "x-forwarded-proto": "https" }),
+    });
   const check = (email: string, password: string) =>
-    api
-      .verifyAppPassword({
-        body: { email, password },
-        headers: new Headers({ host: "bandz.app", "x-forwarded-proto": "https" }),
-      })
-      .then(
-        (result) => result.user,
-        () => null,
-      );
-  return { ...harness, pat, check };
+    verify(email, password).then(
+      (result) => result.user,
+      () => null,
+    );
+  return { ...harness, pat, check, verify };
 }
 
 describe("app passwords", () => {
@@ -86,14 +106,78 @@ describe("app passwords", () => {
     expect(await check("pat@example.com", `${made.key}x`)).toBeNull();
   });
 
-  it("do not verify without the IMAP permission", async () => {
-    const { pat, db, check } = await setup();
+  it("log a mail app in and say what the key may do", async () => {
+    const harness = await setup();
+    const { verify } = harness;
+    const both = await createWith(harness, "pat@example.com", {
+      ...IMAP_PERMISSION,
+      ...SMTP_PERMISSION,
+    });
+    const result = await verify("pat@example.com", both.key);
+    expect(result.user.email).toBe("pat@example.com");
+    expect(result.key).toEqual({ id: both.id, permissions: { imap: ["connect"], smtp: ["send"] } });
+  });
+
+  it("made for reading only carry no send permission", async () => {
+    const { pat, verify } = await setup();
+    const reading = await create(pat, "reading");
+    const result = await verify("pat@example.com", reading.key);
+    expect(result.key.permissions).toEqual(IMAP_PERMISSION);
+    expect(result.key.permissions).not.toMatchObject(SMTP_PERMISSION);
+  });
+
+  it("verify whatever permissions they carry, and report them", async () => {
+    const harness = await setup();
+    const { verify } = harness;
+    const sending = await createWith(harness, "pat@example.com", SMTP_PERMISSION);
+    expect((await verify("pat@example.com", sending.key)).key.permissions).toEqual(SMTP_PERMISSION);
+  });
+
+  it("refused for another user's email write nothing", async () => {
+    const { pat, signIn, browser, db, verify } = await setup();
+    await signIn(browser(), "sam@example.com");
     const made = await create(pat, "mail");
-    db.prepare(`update "apikey" set "permissions" = ? where "id" = ?`).run(
-      JSON.stringify({ other: ["read"] }),
-      made.id,
+    const rows = () => db.prepare(`select * from "apikey"`).all();
+    const before = rows();
+    await expect(verify("sam@example.com", made.key)).rejects.toMatchObject({
+      body: { code: "INVALID_APP_PASSWORD" },
+    });
+    expect(rows()).toEqual(before);
+    // The owner's own login does record use, so the comparison above can tell.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await verify("pat@example.com", made.key);
+    expect(rows()).not.toEqual(before);
+  });
+
+  it("refuse an unknown email and a wrong password with one code, after the same number of reads", async () => {
+    const { pat, db, verify } = await setup();
+    const made = await create(pat, "mail");
+    const reads = async (email: string, password: string) => {
+      const counted = countReads(db);
+      const error = await verify(email, password).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      counted.stop();
+      expect(error).toMatchObject({ body: { code: "INVALID_APP_PASSWORD" } });
+      return counted.count();
+    };
+    const unknown = await reads("nobody@example.com", made.key);
+    const wrong = await reads("pat@example.com", `${made.key}x`);
+    expect(unknown).toBeGreaterThan(0);
+    expect(unknown).toBe(wrong);
+  });
+
+  it("throw when the store fails, and never report an invalid app password", async () => {
+    const { pat, db, verify } = await setup();
+    const made = await create(pat, "mail");
+    db.exec(`drop table "apikey"`);
+    const error = await verify("pat@example.com", made.key).then(
+      () => null,
+      (e: unknown) => e,
     );
-    expect(await check("pat@example.com", made.key)).toBeNull();
+    expect(error).not.toBeNull();
+    expect(error).not.toMatchObject({ body: { code: "INVALID_APP_PASSWORD" } });
   });
 
   it("revoke one at a time, leaving the user's others working", async () => {
@@ -182,6 +266,22 @@ describe("email and password", () => {
     expect(db.prepare(`select id from "apikey"`).all()).toHaveLength(1);
   });
 });
+
+/** Count the select statements a database runs until stopped. */
+function countReads(db: DatabaseSync) {
+  const original = db.prepare.bind(db);
+  let n = 0;
+  db.prepare = (sql: string) => {
+    if (/^\s*select/i.test(sql)) n += 1;
+    return original(sql);
+  };
+  return {
+    count: () => n,
+    stop: () => {
+      db.prepare = original;
+    },
+  };
+}
 
 async function setupWithOther() {
   const base = await setup();

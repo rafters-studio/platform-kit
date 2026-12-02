@@ -1,10 +1,16 @@
-import { apiKey } from "@better-auth/api-key";
+import { API_KEY_TABLE_NAME, apiKey, defaultKeyHasher } from "@better-auth/api-key";
 import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
 
-/** What an app password may do: connect to a mailbox over IMAP. Every user key carries it. */
+/** What an app password may do: connect to a mailbox over IMAP. Every user key carries it by default. */
 export const IMAP_PERMISSION = { imap: ["connect"] };
+
+/**
+ * What an app password may do: send mail over SMTP. The server grants it, beside or instead of
+ * IMAP_PERMISSION, by passing `permissions` to the api-key plugin's `createApiKey`.
+ */
+export const SMTP_PERMISSION = { smtp: ["send"] };
 
 const email = z.string().trim().toLowerCase().pipe(z.email());
 
@@ -44,11 +50,35 @@ export function apiKeys(): ApiKeys {
   ]);
 }
 
+/** The columns of an api-key row that decide whether a key may log in. */
+interface KeyRow {
+  referenceId: string;
+  configId?: string | null;
+  enabled?: boolean | null;
+  expiresAt?: Date | string | null;
+}
+
+/** A key that belongs to the user, is of the default configuration, and is neither disabled nor expired. */
+function belongsTo(row: KeyRow | null, userId: string | undefined): boolean {
+  if (!row || row.referenceId !== userId) return false;
+  if (row.configId && row.configId !== "default") return false;
+  if (row.enabled === false) return false;
+  return !row.expiresAt || new Date(row.expiresAt).getTime() > Date.now();
+}
+
+/** A store failed while a key that had passed the owner check was being used. */
+class AppPasswordStoreError extends Error {
+  override name = "AppPasswordStoreError";
+}
+
 /**
- * The IMAP check, `auth.api.verifyAppPassword`, reachable only from the server (the
- * mail service), never over HTTP. It runs the api-key plugin's own verification with the IMAP
- * permission required, then checks the key belongs to the user with the given email. Like every
- * direct auth.api call under a dynamic base URL, the caller passes `headers` carrying the brand's host.
+ * The login check, `auth.api.verifyAppPassword`, reachable only from the server (the mail service),
+ * never over HTTP. It finds the user by email and the key by its hash, and runs the api-key plugin's
+ * verification, which records the key's use, only when the key is the user's own, so a refused attempt
+ * writes nothing. It requires no particular permission: it returns `{ user, key: { id, permissions } }`
+ * and the caller decides what each protocol needs. Every refusal is one code, INVALID_APP_PASSWORD; a
+ * store failure throws. Like every direct auth.api call under a dynamic base URL, the caller passes
+ * `headers` carrying the brand's host.
  */
 export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
   return {
@@ -62,19 +92,42 @@ export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
           metadata: { SERVER_ONLY: true },
         },
         async (ctx) => {
-          const found = await ctx.context.internalAdapter.findUserByEmail(ctx.body.email);
-          // Called with a context, the endpoint returns its JSON body, though better-auth types it as a Response.
-          const verified = (await keys.endpoints.verifyApiKey({
-            body: { configId: "default", key: ctx.body.password, permissions: IMAP_PERMISSION },
-            context: ctx.context,
-          } as never)) as unknown as { valid: boolean; key: { referenceId: string } | null };
-          if (!found || !verified.valid || verified.key?.referenceId !== found.user.id) {
-            throw APIError.from("UNAUTHORIZED", {
+          const refuse = () =>
+            APIError.from("UNAUTHORIZED", {
               code: "INVALID_APP_PASSWORD",
               message: "Invalid app password",
             });
+          const hashed = await defaultKeyHasher(ctx.body.password);
+          const lookup = () =>
+            ctx.context.adapter.findOne<KeyRow>({
+              model: API_KEY_TABLE_NAME,
+              where: [{ field: "key", value: hashed }],
+            });
+          // Both reads happen whatever the email is, so an unknown email and a wrong password cost the same.
+          const found = await ctx.context.internalAdapter.findUserByEmail(ctx.body.email);
+          if (!belongsTo(await lookup(), found?.user.id) || !found) throw refuse();
+          // Called with a context, the endpoint returns its JSON body, though better-auth types it as a Response.
+          const verified = (await keys.endpoints.verifyApiKey({
+            body: { configId: "default", key: ctx.body.password },
+            context: ctx.context,
+          } as never)) as unknown as {
+            valid: boolean;
+            key: { id: string; permissions: Record<string, string[]> | null } | null;
+          };
+          if (!verified.valid || !verified.key) {
+            // The key passed the owner check, so a refusal here is either a key that changed since or a
+            // store that failed while recording use. The plugin reports both as invalid; read again to tell.
+            if (belongsTo(await lookup(), found.user.id)) {
+              throw new AppPasswordStoreError(
+                "The api-key store failed while recording an app password's use",
+              );
+            }
+            throw refuse();
           }
-          return ctx.json({ user: found.user });
+          return ctx.json({
+            user: found.user,
+            key: { id: verified.key.id, permissions: verified.key.permissions },
+          });
         },
       ),
     },
