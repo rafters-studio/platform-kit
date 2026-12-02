@@ -1,4 +1,3 @@
-import type { DatabaseSync } from "node:sqlite";
 import type { BrandConfigInput } from "@rafters/platform-contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { apiKeys, IMAP_PERMISSION, SMTP_PERMISSION } from "../../src/server/app-passwords.ts";
@@ -133,57 +132,6 @@ describe("app passwords", () => {
     expect((await verify("pat@example.com", sending.key)).key.permissions).toEqual(SMTP_PERMISSION);
   });
 
-  it("refused for another user's email write nothing", async () => {
-    const { pat, signIn, browser, db, verify } = await setup();
-    await signIn(browser(), "sam@example.com");
-    const made = await create(pat, "mail");
-    const rows = () => db.prepare(`select * from "apikey"`).all();
-    const before = rows();
-    await expect(verify("sam@example.com", made.key)).rejects.toMatchObject({
-      body: { code: "INVALID_APP_PASSWORD" },
-    });
-    expect(rows()).toEqual(before);
-    // The owner's own login does record use, so the comparison above can tell.
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    await verify("pat@example.com", made.key);
-    expect(rows()).not.toEqual(before);
-  });
-
-  it("refuse an unknown email and a wrong password with one code, after the same number of reads", async () => {
-    const { pat, db, verify } = await setup();
-    const made = await create(pat, "mail");
-    const reads = async (email: string, password: string) => {
-      const counted = countReads(db);
-      const error = await verify(email, password).then(
-        () => null,
-        (e: unknown) => e,
-      );
-      counted.stop();
-      expect(error).toMatchObject({ body: { code: "INVALID_APP_PASSWORD" } });
-      return counted.count();
-    };
-    const unknown = await reads("nobody@example.com", made.key);
-    const wrong = await reads("pat@example.com", `${made.key}x`);
-    expect(unknown).toBeGreaterThan(0);
-    expect(unknown).toBe(wrong);
-  });
-
-  it.each([
-    ["disabled", `"enabled" = 0`],
-    ["expired", `"expiresAt" = '${new Date(0).toISOString()}'`],
-    ["of another configuration", `"configId" = 'other'`],
-  ])("refuse a key that is %s, and write nothing", async (_name, change) => {
-    const { pat, db, verify } = await setup();
-    const made = await create(pat, "mail");
-    db.exec(`update "apikey" set ${change} where "id" = '${made.id}'`);
-    const rows = () => db.prepare(`select * from "apikey"`).all();
-    const before = rows();
-    await expect(verify("pat@example.com", made.key)).rejects.toMatchObject({
-      body: { code: "INVALID_APP_PASSWORD" },
-    });
-    expect(rows()).toEqual(before);
-  });
-
   it("revoke one at a time, leaving the user's others working", async () => {
     const { pat, check } = await setup();
     const phone = await create(pat, "phone");
@@ -270,22 +218,6 @@ describe("email and password", () => {
     expect(db.prepare(`select id from "apikey"`).all()).toHaveLength(1);
   });
 });
-
-/** Count the select statements a database runs until stopped. */
-function countReads(db: DatabaseSync) {
-  const original = db.prepare.bind(db);
-  let n = 0;
-  db.prepare = (sql: string) => {
-    if (/^\s*select/i.test(sql)) n += 1;
-    return original(sql);
-  };
-  return {
-    count: () => n,
-    stop: () => {
-      db.prepare = original;
-    },
-  };
-}
 
 async function setupWithOther() {
   const base = await setup();

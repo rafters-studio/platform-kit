@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `@rafters/platform-auth`: app passwords say what they may do, and a refused attempt writes nothing. `SMTP_PERMISSION` (`{ smtp: ["send"] }`) joins `IMAP_PERMISSION`; the server gives a key either or both by passing `permissions` to the api-key plugin's `createApiKey`, and a key made without them still carries `imap`. `auth.api.verifyAppPassword` no longer requires a permission: it returns `{ user, key: { id, permissions } }` and the caller decides per protocol, so a key that carries neither permission now verifies. The key's owner is checked before the api-key plugin verifies it, so a valid key presented with another user's email is refused without recording its use. Refusals stay one code, `INVALID_APP_PASSWORD`, and when the plugin says a key is invalid that is the answer. (#78)
+- `@rafters/platform-auth`: app passwords say what they may do. `SMTP_PERMISSION` (`{ smtp: ["send"] }`) joins `IMAP_PERMISSION`; the server gives a key either or both by passing `permissions` to the api-key plugin's `createApiKey`, and a key made without them still carries `imap`. `auth.api.verifyAppPassword` no longer requires a permission: it returns `{ user, key: { id, permissions } }` and the caller decides per protocol, so a key that carries neither permission now verifies. Refusals stay one code, `INVALID_APP_PASSWORD`. (#78)
 
 ## 0.2.0
 

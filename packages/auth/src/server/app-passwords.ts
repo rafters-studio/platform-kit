@@ -1,4 +1,4 @@
-import { API_KEY_TABLE_NAME, apiKey, defaultKeyHasher } from "@better-auth/api-key";
+import { apiKey } from "@better-auth/api-key";
 import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
@@ -50,29 +50,13 @@ export function apiKeys(): ApiKeys {
   ]);
 }
 
-/** The columns of an api-key row that decide whether a key may log in. */
-interface KeyRow {
-  referenceId: string;
-  configId?: string | null;
-  enabled?: boolean | null;
-  expiresAt?: Date | string | null;
-}
-
-/** A key that belongs to the user, is of the default configuration, and is neither disabled nor expired. */
-function belongsTo(row: KeyRow | null, userId: string | undefined): boolean {
-  if (!row || row.referenceId !== userId) return false;
-  if (row.configId && row.configId !== "default") return false;
-  if (row.enabled === false) return false;
-  return !row.expiresAt || new Date(row.expiresAt).getTime() > Date.now();
-}
-
 /**
  * The login check, `auth.api.verifyAppPassword`, reachable only from the server (the mail service),
- * never over HTTP. It finds the user by email and the key by its hash, and runs the api-key plugin's
- * verification, which records the key's use, only when the key is the user's own, so a refused attempt
- * writes nothing. It requires no particular permission: it returns `{ user, key: { id, permissions } }`
- * and the caller decides what each protocol needs. Every refusal is one code, INVALID_APP_PASSWORD. Like every direct auth.api call under a dynamic base URL, the caller passes
- * `headers` carrying the brand's host.
+ * never over HTTP. It runs the api-key plugin's own verification, then checks the key belongs to the
+ * user with the given email. It requires no particular permission: it returns
+ * `{ user, key: { id, permissions } }` and the caller decides what each protocol needs. Every refusal
+ * is one code, INVALID_APP_PASSWORD. Like every direct auth.api call under a dynamic base URL, the
+ * caller passes `headers` carrying the brand's host.
  */
 export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
   return {
@@ -86,29 +70,25 @@ export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
           metadata: { SERVER_ONLY: true },
         },
         async (ctx) => {
-          const refuse = () =>
-            APIError.from("UNAUTHORIZED", {
-              code: "INVALID_APP_PASSWORD",
-              message: "Invalid app password",
-            });
-          const hashed = await defaultKeyHasher(ctx.body.password);
-          const lookup = () =>
-            ctx.context.adapter.findOne<KeyRow>({
-              model: API_KEY_TABLE_NAME,
-              where: [{ field: "key", value: hashed }],
-            });
-          // Both reads happen whatever the email is, so an unknown email and a wrong password cost the same.
           const found = await ctx.context.internalAdapter.findUserByEmail(ctx.body.email);
-          if (!belongsTo(await lookup(), found?.user.id) || !found) throw refuse();
           // Called with a context, the endpoint returns its JSON body, though better-auth types it as a Response.
           const verified = (await keys.endpoints.verifyApiKey({
             body: { configId: "default", key: ctx.body.password },
             context: ctx.context,
           } as never)) as unknown as {
             valid: boolean;
-            key: { id: string; permissions: Record<string, string[]> | null } | null;
+            key: {
+              id: string;
+              referenceId: string;
+              permissions: Record<string, string[]> | null;
+            } | null;
           };
-          if (!verified.valid || !verified.key) throw refuse();
+          if (!found || !verified.valid || verified.key?.referenceId !== found.user.id) {
+            throw APIError.from("UNAUTHORIZED", {
+              code: "INVALID_APP_PASSWORD",
+              message: "Invalid app password",
+            });
+          }
           return ctx.json({
             user: found.user,
             key: { id: verified.key.id, permissions: verified.key.permissions },
