@@ -1,5 +1,9 @@
 # platform-kit
 
+## Unreleased
+
+- `@rafters/platform-auth`: app passwords say what they may do. `SMTP_PERMISSION` (`{ smtp: ["send"] }`) joins `IMAP_PERMISSION`; the server gives a key either or both by passing `permissions` to the api-key plugin's `createApiKey`, and a key made without them still carries `imap`. `auth.api.verifyAppPassword` no longer requires a permission: it returns `{ user, key: { id, permissions } }` and the caller decides per protocol, so a key that carries neither permission now verifies. Refusals stay one code, `INVALID_APP_PASSWORD`. (#78)
+
 ## 0.2.0
 
 Minor bump: 0.1.1's shipped SQL migrations and their install command are replaced by migratr migrations (#49), which is a breaking change before 1.0. Every platform-auth feature merged since 0.1.1 is in this release.

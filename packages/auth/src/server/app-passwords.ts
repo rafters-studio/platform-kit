@@ -3,8 +3,14 @@ import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import * as z from "zod";
 
-/** What an app password may do: connect to a mailbox over IMAP. Every user key carries it. */
+/** What an app password may do: connect to a mailbox over IMAP. Every user key carries it by default. */
 export const IMAP_PERMISSION = { imap: ["connect"] };
+
+/**
+ * What an app password may do: send mail over SMTP. The server grants it, beside or instead of
+ * IMAP_PERMISSION, by passing `permissions` to the api-key plugin's `createApiKey`.
+ */
+export const SMTP_PERMISSION = { smtp: ["send"] };
 
 const email = z.string().trim().toLowerCase().pipe(z.email());
 
@@ -45,10 +51,12 @@ export function apiKeys(): ApiKeys {
 }
 
 /**
- * The IMAP check, `auth.api.verifyAppPassword`, reachable only from the server (the
- * mail service), never over HTTP. It runs the api-key plugin's own verification with the IMAP
- * permission required, then checks the key belongs to the user with the given email. Like every
- * direct auth.api call under a dynamic base URL, the caller passes `headers` carrying the brand's host.
+ * The login check, `auth.api.verifyAppPassword`, reachable only from the server (the mail service),
+ * never over HTTP. It runs the api-key plugin's own verification, then checks the key belongs to the
+ * user with the given email. It requires no particular permission: it returns
+ * `{ user, key: { id, permissions } }` and the caller decides what each protocol needs. Every refusal
+ * is one code, INVALID_APP_PASSWORD. Like every direct auth.api call under a dynamic base URL, the
+ * caller passes `headers` carrying the brand's host.
  */
 export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
   return {
@@ -65,16 +73,26 @@ export function appPasswords(keys: ApiKeys): BetterAuthPlugin {
           const found = await ctx.context.internalAdapter.findUserByEmail(ctx.body.email);
           // Called with a context, the endpoint returns its JSON body, though better-auth types it as a Response.
           const verified = (await keys.endpoints.verifyApiKey({
-            body: { configId: "default", key: ctx.body.password, permissions: IMAP_PERMISSION },
+            body: { configId: "default", key: ctx.body.password },
             context: ctx.context,
-          } as never)) as unknown as { valid: boolean; key: { referenceId: string } | null };
+          } as never)) as unknown as {
+            valid: boolean;
+            key: {
+              id: string;
+              referenceId: string;
+              permissions: Record<string, string[]> | null;
+            } | null;
+          };
           if (!found || !verified.valid || verified.key?.referenceId !== found.user.id) {
             throw APIError.from("UNAUTHORIZED", {
               code: "INVALID_APP_PASSWORD",
               message: "Invalid app password",
             });
           }
-          return ctx.json({ user: found.user });
+          return ctx.json({
+            user: found.user,
+            key: { id: verified.key.id, permissions: verified.key.permissions },
+          });
         },
       ),
     },
