@@ -1,7 +1,16 @@
 # platform-kit
 
-## Unreleased
+## 0.3.0
 
+Minor bump: `auth.api.verifyAppPassword` no longer refuses an app password that lacks the `imap` permission (#78), which is a breaking change before 1.0.
+
+### Upgrading from 0.2.0
+
+A brand that relied on `verifyAppPassword` to refuse a password without `imap` now checks `key.permissions` in the result itself. App passwords already made keep `imap`, and there is no migration. Update the three packages to 0.3.0 together.
+
+### Changes
+
+- The repo pins pnpm in `packageManager` and runs on `@rafters/toolchain`. No change to what is published. (#74, #76)
 - `@rafters/platform-auth`: app passwords say what they may do. `SMTP_PERMISSION` (`{ smtp: ["send"] }`) joins `IMAP_PERMISSION`; the server gives a key either or both by passing `permissions` to the api-key plugin's `createApiKey`, and a key made without them still carries `imap`. `auth.api.verifyAppPassword` no longer requires a permission: it returns `{ user, key: { id, permissions } }` and the caller decides per protocol, so a key that carries neither permission now verifies. Refusals stay one code, `INVALID_APP_PASSWORD`. (#78)
 
 ## 0.2.0
